@@ -1,0 +1,137 @@
+
+name: Build MDX Live Studio APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Android project
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p /tmp/mdx-source
+
+          echo "Searching for MDX source ZIP files..."
+
+          ZIP_NAME=$(python3 - <<'PY'
+          import glob
+          import os
+          import re
+
+          files = glob.glob("MDX-Live-Studio-v*.zip")
+
+          def version_key(path):
+              name = os.path.basename(path)
+              match = re.search(r'-v(\d+(?:\.\d+)*)\.zip$', name)
+              if not match:
+                  return ()
+              return tuple(int(x) for x in match.group(1).split('.'))
+
+          files.sort(key=version_key, reverse=True)
+
+          if files:
+              print(files[0])
+          elif os.path.isfile("MDX-Live-Studio-Source.zip"):
+              print("MDX-Live-Studio-Source.zip")
+          elif os.path.isfile("MDX-Live-Studio.zip"):
+              print("MDX-Live-Studio.zip")
+          PY
+          )
+
+          if [ -z "$ZIP_NAME" ]; then
+            echo "ERROR: MDX source ZIP not found!"
+            ls -lah
+            exit 1
+          fi
+
+          echo "Selected source: $ZIP_NAME"
+
+          unzip -q "$ZIP_NAME" -d /tmp/mdx-source
+
+          PROJECT_FILE=$(find /tmp/mdx-source \
+            -type f \( -name settings.gradle \
+            -o -name settings.gradle.kts \) \
+            | head -n 1)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: Android Gradle project not found!"
+            find /tmp/mdx-source -maxdepth 5 -type f
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+
+          echo "Android project: $PROJECT_DIR"
+
+          cp -a "$PROJECT_DIR"/. .
+
+          if [ ! -f "app/build.gradle" ] && \
+             [ ! -f "app/build.gradle.kts" ]; then
+            echo "ERROR: app Gradle file not found!"
+            find . -maxdepth 4 -type f
+            exit 1
+          fi
+
+          echo "MDX project extracted successfully!"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK with retries
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4; do
+            echo "Build attempt $attempt of 4"
+
+            if gradle assembleDebug --no-daemon --stacktrace; then
+
+              APK="app/build/outputs/apk/debug/app-debug.apk"
+
+              if [ -f "$APK" ]; then
+                echo "APK built successfully!"
+                exit 0
+              fi
+
+              echo "APK file not found after build."
+              exit 1
+            fi
+
+            if [ "$attempt" -lt 4 ]; then
+              WAIT=$((attempt * 30))
+              echo "Waiting ${WAIT} seconds..."
+              sleep "$WAIT"
+            fi
+          done
+
+          echo "All build attempts failed!"
+          exit 1
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MDX-Live-Studio-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
